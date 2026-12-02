@@ -4,45 +4,84 @@
     Configure Codex to use a local Sub2API-compatible provider.
 
 .DESCRIPTION
-    This script backs up existing Codex files, then replaces config.toml and
-    codex-models.json with a complete configuration. No previous config.toml
-    settings are preserved.
+    This script backs up existing Codex files, then replaces config.toml with
+    a complete configuration. By default, Codex refreshes the model catalog
+    from the Sub2API /models endpoint. ModelsFile and CatalogUrl opt into a
+    static model catalog instead.
 
-    The bearer token and base URL are requested interactively when omitted and
-    are never stored in this script.
+    The bearer token is requested interactively and is never stored in this
+    script. The base URL is requested interactively when omitted.
 
 .EXAMPLE
     .\configure-codex-sub2api.ps1
 
 .EXAMPLE
-    .\configure-codex-sub2api.ps1 -BaseUrl 'http://127.0.0.1:8080' -DefaultModel 'gpt-5.5'
+    .\configure-codex-sub2api.ps1 -BaseUrl 'http://127.0.0.1:8080'
 #>
 
 [CmdletBinding()]
 param(
     [string]$BaseUrl = '',
-    [string]$DefaultModel = 'gpt-5.5',
+    [string]$DefaultModel = '',
     [string]$ModelsFile = '',
-    [string]$CatalogUrl = 'https://raw.githubusercontent.com/manghuang/sub2api/main/codex-models-minimal.json',
-    [string]$CodexHome = $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' })
+    [string]$CatalogUrl = '',
+    [string]$CodexHome = $(if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $env:USERPROFILE '.codex' }),
+    [switch]$PromptForBearerToken
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
-# Use a local catalog next to the script when available. Remote execution falls back to CatalogUrl.
-$catalogText = $null
-$catalogSource = $null
-if ([string]::IsNullOrWhiteSpace($ModelsFile) -and -not [string]::IsNullOrWhiteSpace($PSScriptRoot)) {
-    $localModelsFile = Join-Path $PSScriptRoot 'codex-models-minimal.json'
-    if (Test-Path -LiteralPath $localModelsFile -PathType Leaf) {
-        $ModelsFile = $localModelsFile
-    }
-}
-
 function ConvertTo-TomlBasicString {
     param([Parameter(Mandatory)][string]$Value)
     return ($Value.Replace('\', '\\').Replace('"', '\"') -replace [char]13, '\r' -replace [char]10, '\n' -replace [char]9, '\t')
+}
+
+function ConvertFrom-TomlBasicString {
+    param([Parameter(Mandatory)][string]$Value)
+    $builder = New-Object Text.StringBuilder
+    for ($index = 0; $index -lt $Value.Length; $index++) {
+        if ($Value[$index] -ne '\') {
+            [void]$builder.Append($Value[$index])
+            continue
+        }
+        $index++
+        if ($index -ge $Value.Length) {
+            return $null
+        }
+        switch ([string]$Value[$index]) {
+            'b' { [void]$builder.Append([char]8) }
+            't' { [void]$builder.Append([char]9) }
+            'n' { [void]$builder.Append([char]10) }
+            'f' { [void]$builder.Append([char]12) }
+            'r' { [void]$builder.Append([char]13) }
+            '"' { [void]$builder.Append('"') }
+            '\' { [void]$builder.Append('\') }
+            default { return $null }
+        }
+    }
+    return $builder.ToString()
+}
+
+function Get-ExistingCodexProviderValue {
+    param(
+        [Parameter(Mandatory)][string]$Path,
+        [Parameter(Mandatory)][string]$Name
+    )
+    if (!(Test-Path -LiteralPath $Path -PathType Leaf)) {
+        return $null
+    }
+    $inOpenAIProvider = $false
+    foreach ($line in (Get-Content -LiteralPath $Path -Encoding UTF8)) {
+        if ($line -match '^\s*\[([^\]]+)\]\s*(?:#.*)?$') {
+            $inOpenAIProvider = $Matches[1] -ieq 'model_providers.OpenAI'
+            continue
+        }
+        if ($inOpenAIProvider -and $line -match ('^\s*' + [regex]::Escape($Name) + '\s*=\s*"((?:\\.|[^"\\])*)"\s*(?:#.*)?$')) {
+            return ConvertFrom-TomlBasicString -Value $Matches[1]
+        }
+    }
+    return $null
 }
 
 function Read-RequiredBearerToken {
@@ -79,35 +118,19 @@ function New-BackupDirectory {
     return $backup
 }
 
-if ([string]::IsNullOrWhiteSpace($ModelsFile)) {
-    if ([string]::IsNullOrWhiteSpace($CatalogUrl)) {
-        throw 'No model catalog source was provided.'
-    }
-    try {
-        $catalogText = (Invoke-WebRequest -Uri $CatalogUrl -UseBasicParsing).Content
-    } catch {
-        throw "Unable to download model catalog from $CatalogUrl : $($_.Exception.Message)"
-    }
-    $catalogSource = $CatalogUrl
-} else {
-    if (!(Test-Path -LiteralPath $ModelsFile -PathType Leaf)) {
-        throw "Model catalog file not found: $ModelsFile"
-    }
-    $catalogText = Get-Content -LiteralPath $ModelsFile -Raw -Encoding UTF8
-    $catalogSource = [IO.Path]::GetFullPath($ModelsFile)
-}
-$models = $catalogText | ConvertFrom-Json
-$modelSlugs = @($models.models | ForEach-Object { [string]$_.slug })
-if ($modelSlugs.Count -eq 0) {
-    throw "Model catalog is empty: $ModelsFile"
-}
-if ($modelSlugs -notcontains $DefaultModel) {
-    throw "Default model '$DefaultModel' is not in the catalog. Available models: $($modelSlugs -join ', ')"
-}
+$codexHomeResolved = [IO.Path]::GetFullPath($CodexHome)
+$configPath = Join-Path $codexHomeResolved 'config.toml'
+$catalogPath = Join-Path $codexHomeResolved 'codex-models.json'
+$existingBaseUrl = Get-ExistingCodexProviderValue -Path $configPath -Name 'base_url'
+$existingToken = Get-ExistingCodexProviderValue -Path $configPath -Name 'experimental_bearer_token'
 
-$token = Read-RequiredBearerToken
 if ([string]::IsNullOrWhiteSpace($BaseUrl)) {
-    $BaseUrl = Read-Host 'Enter base_url (for example http://127.0.0.1:8080)'
+    if (-not [string]::IsNullOrWhiteSpace($existingBaseUrl)) {
+        $BaseUrl = $existingBaseUrl
+        Write-Host "Using base_url from the existing Codex configuration: $BaseUrl"
+    } else {
+        $BaseUrl = Read-Host 'Enter base_url (for example http://127.0.0.1:8080)'
+    }
 }
 $BaseUrl = $BaseUrl.Trim()
 $markdownUrl = [regex]::Match($BaseUrl, '^\s*\[[^]]+\]\(([^)]+)\)\s*$')
@@ -119,10 +142,88 @@ if ($BaseUrl -notmatch '^https?://[^\s]+$') {
     throw 'base_url must start with http:// or https:// and contain no spaces.'
 }
 
-$codexHomeResolved = [IO.Path]::GetFullPath($CodexHome)
-$configPath = Join-Path $codexHomeResolved 'config.toml'
-$catalogPath = Join-Path $codexHomeResolved 'codex-models.json'
+if (-not $PromptForBearerToken -and -not [string]::IsNullOrWhiteSpace($existingToken)) {
+    $token = $existingToken
+    Write-Host 'Reusing the API key from the existing Codex configuration.'
+} else {
+    $token = Read-RequiredBearerToken
+}
+
+$useStaticCatalog = -not [string]::IsNullOrWhiteSpace($ModelsFile) -or -not [string]::IsNullOrWhiteSpace($CatalogUrl)
+if (-not [string]::IsNullOrWhiteSpace($ModelsFile) -and -not [string]::IsNullOrWhiteSpace($CatalogUrl)) {
+    throw 'Specify either ModelsFile or CatalogUrl, not both.'
+}
+
+$catalogText = $null
+$catalogSource = $null
+$catalogUrl = $null
+$modelSlugs = @()
+if ($useStaticCatalog) {
+    if (-not [string]::IsNullOrWhiteSpace($ModelsFile)) {
+        if (!(Test-Path -LiteralPath $ModelsFile -PathType Leaf)) {
+            throw "Model catalog file not found: $ModelsFile"
+        }
+        $catalogText = Get-Content -LiteralPath $ModelsFile -Raw -Encoding UTF8
+        $catalogSource = [IO.Path]::GetFullPath($ModelsFile)
+    } else {
+        try {
+            $catalogText = (Invoke-WebRequest -Uri $CatalogUrl -UseBasicParsing -TimeoutSec 30).Content
+        } catch {
+            throw "Unable to download model catalog from $CatalogUrl : $($_.Exception.Message)"
+        }
+        $catalogSource = $CatalogUrl
+    }
+
+    try {
+        $catalogDocument = $catalogText | ConvertFrom-Json
+    } catch {
+        throw "Model catalog is not valid JSON: $catalogSource"
+    }
+    if ($null -eq $catalogDocument) {
+        throw "Model catalog is empty: $catalogSource"
+    }
+    $catalogModelsProperty = $catalogDocument.PSObject.Properties['models']
+    if ($null -ne $catalogModelsProperty) {
+        $modelSlugs = @($catalogModelsProperty.Value | ForEach-Object { [string]$_.slug } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+} else {
+    $catalogUrl = $BaseUrl.TrimEnd('/') + '/models'
+    try {
+        $modelsResponse = Invoke-WebRequest -Uri $catalogUrl -Headers @{ Authorization = "Bearer $token" } -UseBasicParsing -TimeoutSec 30
+        $modelsDocument = $modelsResponse.Content | ConvertFrom-Json
+    } catch {
+        throw "Unable to read available models from $catalogUrl : $($_.Exception.Message). Check the base URL and API key, or specify -ModelsFile or -CatalogUrl to use a static catalog."
+    }
+
+    if ($null -eq $modelsDocument) {
+        throw "Model list response was empty: $catalogUrl"
+    }
+    $manifestModelsProperty = $modelsDocument.PSObject.Properties['models']
+    $openAIDataProperty = $modelsDocument.PSObject.Properties['data']
+    if ($null -ne $manifestModelsProperty) {
+        $modelSlugs = @($manifestModelsProperty.Value | ForEach-Object { [string]$_.slug } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    } elseif ($null -ne $openAIDataProperty) {
+        $modelSlugs = @($openAIDataProperty.Value | ForEach-Object { [string]$_.id } | Where-Object { -not [string]::IsNullOrWhiteSpace($_) })
+    }
+    $catalogSource = $catalogUrl
+}
+
+if ($modelSlugs.Count -eq 0) {
+    throw "Model catalog is empty: $catalogSource"
+}
+if ([string]::IsNullOrWhiteSpace($DefaultModel)) {
+    $DefaultModel = $modelSlugs[0]
+}
+if ($modelSlugs -notcontains $DefaultModel) {
+    throw "Default model '$DefaultModel' is not available. Available models: $($modelSlugs -join ', ')"
+}
+
 $catalogPathToml = $catalogPath.Replace('\', '/')
+$catalogConfigLine = if ($useStaticCatalog) {
+    'model_catalog_json = "' + (ConvertTo-TomlBasicString $catalogPathToml) + '"'
+} else {
+    'model_catalog_url = "' + (ConvertTo-TomlBasicString $catalogUrl) + '"'
+}
 New-Item -ItemType Directory -Path $codexHomeResolved -Force | Out-Null
 $backupPath = New-BackupDirectory -Root $codexHomeResolved -Files @($configPath, $catalogPath)
 
@@ -132,7 +233,7 @@ model_provider = "OpenAI"
 model = "$(ConvertTo-TomlBasicString $DefaultModel)"
 review_model = "$(ConvertTo-TomlBasicString $DefaultModel)"
 disable_response_storage = true
-model_catalog_json = "$(ConvertTo-TomlBasicString $catalogPathToml)"
+$catalogConfigLine
 network_access = "enabled"
 windows_wsl_setup_acknowledged = true
 
@@ -149,22 +250,35 @@ goals = true
 "@
 
 $tempConfig = "$configPath.tmp-$([guid]::NewGuid().ToString('N'))"
-$tempCatalog = "$catalogPath.tmp-$([guid]::NewGuid().ToString('N'))"
+$tempCatalog = $null
 try {
     [IO.File]::WriteAllText($tempConfig, $configText, (New-Object Text.UTF8Encoding($false)))
-    [IO.File]::WriteAllText($tempCatalog, $catalogText, (New-Object Text.UTF8Encoding($false)) )
+    if ($useStaticCatalog) {
+        $tempCatalog = "$catalogPath.tmp-$([guid]::NewGuid().ToString('N'))"
+        [IO.File]::WriteAllText($tempCatalog, $catalogText, (New-Object Text.UTF8Encoding($false)))
+    }
     Move-Item -LiteralPath $tempConfig -Destination $configPath -Force
-    Move-Item -LiteralPath $tempCatalog -Destination $catalogPath -Force
+    if ($useStaticCatalog) {
+        Move-Item -LiteralPath $tempCatalog -Destination $catalogPath -Force
+    }
 } finally {
-    Remove-Item -LiteralPath $tempConfig, $tempCatalog -Force -ErrorAction SilentlyContinue
+    Remove-Item -LiteralPath $tempConfig -Force -ErrorAction SilentlyContinue
+    if ($null -ne $tempCatalog) {
+        Remove-Item -LiteralPath $tempCatalog -Force -ErrorAction SilentlyContinue
+    }
 }
 
 Write-Host ''
 Write-Host 'Codex configuration replaced successfully.' -ForegroundColor Green
 Write-Host "base_url: $BaseUrl"
 Write-Host "config file: $configPath"
-Write-Host "model catalog: $catalogPath"
-Write-Host "catalog source: $catalogSource"
+if ($useStaticCatalog) {
+    Write-Host "model catalog file: $catalogPath"
+    Write-Host "catalog source: $catalogSource"
+} else {
+    Write-Host "model catalog URL: $catalogUrl"
+    Write-Host 'Codex will refresh the model catalog from this URL.'
+}
 Write-Host "default model: $DefaultModel"
 if ($null -ne $backupPath) {
     Write-Host "backup directory: $backupPath"
